@@ -1,0 +1,83 @@
+rules_version = '2';
+
+// Free & Open CDN — Firestore security rules.
+//
+// Principles:
+// - Authenticated users may READ their own projects / assets / apiKeys /
+//   usageMetrics in real time (dashboard live updates).
+// - NO direct client writes to assets, apiKeys, usageMetrics — all writes
+//   go through server API routes (which verify auth + API keys + quotas).
+// - projects may only be written by their owner, and only through the
+//   client for fields the owner controls (create/update of own project).
+//   Deletion and quota counters are server-side only.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // --- Users -------------------------------------------------------------
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      // Profile fields are written by the server after auth; the client
+      // may update only its own display fields.
+      allow create, update: if isOwner(userId)
+        && request.resource.data.userId == userId;
+      allow delete: if false;
+    }
+
+    // --- Projects ----------------------------------------------------------
+    match /projects/{projectId} {
+      allow read: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+      // Owner may create/update their own project. Server-side fields
+      // (totalAssets, totalStorageBytes, cacheVersion) must not be set
+      // arbitrarily by the client on create.
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.totalAssets == 0
+        && request.resource.data.totalStorageBytes == 0
+        && request.resource.data.cacheVersion == 1;
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.totalAssets == resource.data.totalAssets
+        && request.resource.data.totalStorageBytes == resource.data.totalStorageBytes;
+      // Project deletion is server-side only (must purge R2 objects + keys).
+      allow delete: if false;
+    }
+
+    // --- Assets: read-only for the client, never writable ------------------
+    match /assets/{assetId} {
+      allow read: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+      allow write: if false;
+    }
+
+    // --- API keys: read-only for the client, never writable ----------------
+    // (Key secrets are only ever shown once, at creation, by the server.)
+    match /apiKeys/{keyId} {
+      allow read: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+      allow write: if false;
+    }
+
+    // --- Usage metrics: read-only for the client, never writable -----------
+    match /usageMetrics/{metricId} {
+      allow read: if isSignedIn()
+        && resource.data.userId == request.auth.uid;
+      allow write: if false;
+    }
+
+    // --- Everything else: deny by default ----------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
